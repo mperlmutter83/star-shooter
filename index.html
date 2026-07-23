@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Star Shooter</title>
+<meta name="description" content="Star Shooter — blast the falling stars, rack up points. Free browser game.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⭐</text></svg>">
+<script>p5.disableFriendlyErrors = true;</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.11.3/p5.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #050510; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script>
+// ================= Configuration =================
+const CONFIG = {
+  shipSpeed: 7,
+  laserSpeed: 13,
+  shotCooldown: 170,       // ms between shots
+  startLives: 3,
+  invulnMs: 1600,          // grace period after taking a hit
+  goldChance: 0.12,        // fraction of stars that are gold (50 pts)
+};
+
+const HUE = { laser: 190, star: 50, gold: 40, ship: 200 };
+
+// ================= State =================
+let gameState = "start";   // "start" | "playing" | "gameover"
+let shipX, shipY;
+let lasers = [], starsF = [], particles = [], popups = [];
+let bgStars = [], nebulaG = null;
+let score = 0, best = 0, lives = CONFIG.startLives;
+let lastShot = 0, lastSpawn = 0, playStart = 0;
+let invulnUntil = 0, shake = 0;
+let audioCtx = null;
+
+try { best = parseInt(localStorage.getItem("starShooterBest") || "0", 10) || 0; } catch (e) {}
+
+// ================= Setup =================
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  pixelDensity(1);
+  colorMode(HSB, 360, 100, 100, 100);
+  textFont("Verdana");
+  shipX = width / 2;
+  shipY = height - 90;
+  initBgStars();
+  buildNebula();
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+  shipY = height - 90;
+  shipX = constrain(shipX, 30, width - 30);
+  initBgStars();
+  buildNebula();
+}
+
+function initBgStars() {
+  bgStars = [];
+  for (let i = 0; i < 150; i++) {
+    bgStars.push({
+      x: random(width), y: random(height),
+      size: random(0.5, 2.2),
+      layer: random([0.25, 0.55, 1]),
+      phase: random(TWO_PI),
+    });
+  }
+}
+
+// Nebula painted once into an offscreen buffer (cheap per-frame)
+function buildNebula() {
+  nebulaG = createGraphics(width, height);
+  nebulaG.colorMode(HSB, 360, 100, 100, 100);
+  const ctx = nebulaG.drawingContext;
+  const blobs = [
+    { x: 0.22, y: 0.28, r: 0.55, c: "rgba(122, 60, 200, 0.16)" },  // violet
+    { x: 0.78, y: 0.18, r: 0.45, c: "rgba(30, 140, 190, 0.13)" },  // teal
+    { x: 0.62, y: 0.75, r: 0.60, c: "rgba(190, 40, 130, 0.10)" },  // magenta
+    { x: 0.15, y: 0.85, r: 0.42, c: "rgba(40, 80, 200, 0.12)" },   // blue
+  ];
+  for (const b of blobs) {
+    const R = Math.max(width, height) * b.r;
+    const g = ctx.createRadialGradient(width * b.x, height * b.y, 0, width * b.x, height * b.y, R);
+    g.addColorStop(0, b.c);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, width, height);
+  }
+}
+
+// ================= Main loop =================
+function draw() {
+  push();
+  if (shake > 0.4) {
+    translate(random(-shake, shake), random(-shake, shake));
+    shake *= 0.86;
+  }
+
+  drawBackground();
+
+  const elapsed = gameState === "playing" ? (millis() - playStart) / 1000 : 0;
+  maybeSpawn(elapsed);
+  if (gameState === "playing") handleInput();
+  updateLasers();
+  updateStars(elapsed);
+  updateParticles();
+  updatePopups();
+
+  if (gameState !== "start") drawShip();
+  drawLasers();
+  drawStars();
+  drawParticles();
+  drawPopups();
+  pop();
+
+  if (gameState === "playing") drawHUD();
+  else if (gameState === "start") drawStartScreen();
+  else if (gameState === "gameover") drawGameOver();
+}
+
+// ================= Background =================
+function drawBackground() {
+  background(240, 62, 4);
+  if (nebulaG) image(nebulaG, 0, 0);
+  noStroke();
+  for (const s of bgStars) {
+    const tw = 45 + 40 * Math.sin(millis() * 0.002 * s.layer + s.phase);
+    fill(220, 15, tw);
+    circle(s.x, s.y, s.size);
+    s.y += 0.12 * s.layer;
+    if (s.y > height + 2) { s.y = -2; s.x = random(width); }
+  }
+}
+
+// ================= Spawning =================
+function maybeSpawn(elapsed) {
+  if (gameState === "gameover") return;
+  const interval = gameState === "start" ? 1500 : Math.max(220, 850 - elapsed * 16);
+  if (millis() - lastSpawn < interval) return;
+  lastSpawn = millis();
+  const gold = random() < CONFIG.goldChance;
+  starsF.push({
+    x: random(50, width - 50),
+    y: -40,
+    r: gold ? random(14, 19) : random(16, 26),
+    speed: (gold ? 2.6 : 1.5) + elapsed * 0.045 + random(0.7),
+    swayFreq: random(0.001, 0.003),
+    phase: random(TWO_PI),
+    rot: random(TWO_PI),
+    rotSpeed: random(-0.035, 0.035),
+    gold,
+  });
+}
+
+// ================= Input =================
+function handleInput() {
+  let move = 0;
+  if (keyIsDown(LEFT_ARROW) || keyIsDown(65)) move -= 1;  // A
+  if (keyIsDown(RIGHT_ARROW) || keyIsDown(68)) move += 1; // D
+  shipX += move * CONFIG.shipSpeed;
+  if (touches.length > 0) shipX = lerp(shipX, touches[0].x, 0.3);
+  shipX = constrain(shipX, 30, width - 30);
+
+  if ((keyIsDown(32) || touches.length > 0) && millis() - lastShot > CONFIG.shotCooldown) shoot();
+}
+
+function keyPressed() {
+  ensureAudio();
+  if (key === " ") {
+    if (gameState !== "playing") startGame();
+    else shoot();
+    return false;
+  }
+  if ((key === "r" || key === "R") && gameState === "gameover") startGame();
+  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)) return false;
+}
+
+function mousePressed() {
+  ensureAudio();
+  if (gameState !== "playing") startGame();
+  return false;
+}
+
+function touchStarted() {
+  ensureAudio();
+  if (gameState !== "playing") startGame();
+  return false;
+}
+
+// ================= Game flow =================
+function startGame() {
+  score = 0;
+  lives = CONFIG.startLives;
+  lasers = []; starsF = []; particles = []; popups = [];
+  playStart = millis();
+  lastSpawn = millis();
+  lastShot = 0;
+  invulnUntil = 0;
+  gameState = "playing";
+}
+
+function endGame() {
+  gameState = "gameover";
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem("starShooterBest", String(best)); } catch (e) {}
+  }
+}
+
+function shoot() {
+  if (millis() - lastShot <= CONFIG.shotCooldown) return;
+  lasers.push({ x: shipX, y: shipY - 26 });
+  lastShot = millis();
+  sfx(900, 0.08, "square", 0.035, 240);
+}
+
+// ================= Entities =================
+function updateLasers() {
+  for (let i = lasers.length - 1; i >= 0; i--) {
+    lasers[i].y -= CONFIG.laserSpeed;
+    if (lasers[i].y < -30) lasers.splice(i, 1);
+  }
+}
+
+function updateStars() {
+  for (let i = starsF.length - 1; i >= 0; i--) {
+    const s = starsF[i];
+    s.y += s.speed;
+    s.x += Math.sin(millis() * s.swayFreq + s.phase) * 0.6;
+    s.rot += s.rotSpeed;
+    if (s.y > height + 50) { starsF.splice(i, 1); continue; }
+    if (gameState !== "playing") continue;
+
+    // laser hit?
+    let hit = false;
+    for (let j = lasers.length - 1; j >= 0; j--) {
+      const l = lasers[j];
+      if (Math.abs(l.x - s.x) < s.r && Math.abs(l.y - s.y) < s.r + 10) {
+        lasers.splice(j, 1);
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      const pts = s.gold ? 50 : 10;
+      score += pts;
+      popups.push({ x: s.x, y: s.y, text: "+" + pts, life: 1, gold: s.gold });
+      burst(s.x, s.y, s.gold ? HUE.gold : HUE.star, s.gold ? 28 : 16);
+      if (s.gold) { sfx(660, 0.09, "square", 0.05); setTimeout(() => sfx(990, 0.14, "square", 0.05), 70); }
+      else sfx(220, 0.22, "sawtooth", 0.06, 45);
+      starsF.splice(i, 1);
+      continue;
+    }
+
+    // ship collision?
+    if (millis() > invulnUntil) {
+      const d = Math.sqrt((s.x - shipX) * (s.x - shipX) + (s.y - shipY) * (s.y - shipY));
+      if (d < s.r + 16) {
+        burst(shipX, shipY, 0, 32);
+        sfx(130, 0.4, "triangle", 0.1, 35);
+        lives--;
+        invulnUntil = millis() + CONFIG.invulnMs;
+        shake = 10;
+        starsF.splice(i, 1);
+        if (lives <= 0) endGame();
+      }
+    }
+  }
+}
+
+function burst(x, y, hue, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x, y,
+      vx: random(-3.2, 3.2),
+      vy: random(-4, 1.2),
+      size: random(2, 5),
+      hue: hue || random(40, 60),
+      life: 1,
+      decay: random(0.02, 0.05),
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.05;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function updatePopups() {
+  for (let i = popups.length - 1; i >= 0; i--) {
+    popups[i].y -= 1.1;
+    popups[i].life -= 0.022;
+    if (popups[i].life <= 0) popups.splice(i, 1);
+  }
+}
+
+// ================= Rendering =================
+function starPath(r) {
+  beginShape();
+  for (let i = 0; i < 10; i++) {
+    const ang = -HALF_PI + (i * PI) / 5;
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    vertex(Math.cos(ang) * rad, Math.sin(ang) * rad);
+  }
+  endShape(CLOSE);
+}
+
+function drawStars() {
+  for (const s of starsF) {
+    push();
+    translate(s.x, s.y);
+    rotate(s.rot);
+    drawingContext.shadowBlur = 18;
+    drawingContext.shadowColor = s.gold ? "rgba(255, 200, 60, 0.9)" : "rgba(255, 235, 150, 0.8)";
+    if (s.gold) fill(HUE.gold, 95, 100);
+    else fill(HUE.star, 70, 96);
+    noStroke();
+    starPath(s.r);
+    drawingContext.shadowBlur = 0;
+    fill(0, 0, 100, 85);
+    starPath(s.r * 0.42);
+    pop();
+  }
+}
+
+function drawLasers() {
+  blendMode(ADD);
+  for (const l of lasers) {
+    drawingContext.shadowBlur = 14;
+    drawingContext.shadowColor = "rgba(80, 220, 255, 0.9)";
+    stroke(HUE.laser, 90, 100);
+    strokeWeight(3.5);
+    line(l.x, l.y - 8, l.x, l.y + 12);
+    stroke(HUE.laser, 40, 100, 45);
+    strokeWeight(9);
+    line(l.x, l.y - 8, l.x, l.y + 12);
+  }
+  drawingContext.shadowBlur = 0;
+  blendMode(BLEND);
+}
+
+function drawParticles() {
+  blendMode(ADD);
+  noStroke();
+  for (const p of particles) {
+    fill(p.hue, 85, 100, p.life * 90);
+    circle(p.x, p.y, p.size * p.life * 2);
+  }
+  blendMode(BLEND);
+}
+
+function drawPopups() {
+  textAlign(CENTER, CENTER);
+  textStyle(BOLD);
+  textSize(18);
+  for (const p of popups) {
+    fill(p.gold ? color(HUE.gold, 95, 100, p.life * 100) : color(0, 0, 100, p.life * 100));
+    text(p.text, p.x, p.y);
+  }
+  textStyle(NORMAL);
+}
+
+function drawShip() {
+  const blink = millis() < invulnUntil && Math.floor(millis() / 120) % 2 === 0;
+  push();
+  translate(shipX, shipY);
+  // engine flame
+  const flame = 12 + random(8);
+  noStroke();
+  fill(25, 95, 100, blink ? 30 : 80);
+  triangle(-6, 14, 6, 14, 0, 14 + flame);
+  // hull
+  drawingContext.shadowBlur = 20;
+  drawingContext.shadowColor = "rgba(90, 200, 255, 0.8)";
+  fill(HUE.ship, 80, blink ? 35 : 85);
+  triangle(-18, 14, 18, 14, 0, -22);
+  drawingContext.shadowBlur = 0;
+  // cockpit
+  fill(HUE.laser, 60, 100, blink ? 40 : 95);
+  circle(0, -2, 8);
+  // wing tips
+  fill(HUE.ship, 90, blink ? 30 : 70);
+  triangle(-18, 14, -26, 20, -14, 6);
+  triangle(18, 14, 26, 20, 14, 6);
+  pop();
+}
+
+// ================= HUD & screens =================
+function drawHUD() {
+  noStroke();
+  textAlign(LEFT, TOP);
+  textStyle(BOLD);
+  textSize(26);
+  drawingContext.shadowBlur = 12;
+  drawingContext.shadowColor = "rgba(120, 220, 255, 0.7)";
+  fill(HUE.laser, 50, 100);
+  text("SCORE " + score, 20, 16);
+  drawingContext.shadowBlur = 0;
+  textSize(13);
+  textStyle(NORMAL);
+  fill(0, 0, 100, 60);
+  text("BEST " + best, 22, 50);
+  // lives as mini ships
+  for (let i = 0; i < lives; i++) {
+    const x = width - 28 - i * 26;
+    fill(HUE.ship, 80, 85);
+    triangle(x - 8, 22, x + 8, 22, x, 6);
+  }
+}
+
+function dimOverlay(a) {
+  noStroke();
+  fill(240, 60, 3, a);
+  rect(0, 0, width, height);
+}
+
+function drawStartScreen() {
+  dimOverlay(55);
+  const pulse = 80 + 20 * Math.sin(millis() * 0.003);
+  textAlign(CENTER, CENTER);
+  textStyle(BOLD);
+  drawingContext.shadowBlur = 30;
+  drawingContext.shadowColor = "rgba(255, 220, 90, 0.8)";
+  fill(50, 85, pulse);
+  textSize(Math.min(64, width * 0.1));
+  text("STAR SHOOTER", width / 2, height * 0.32);
+  drawingContext.shadowBlur = 0;
+  textStyle(NORMAL);
+  fill(0, 0, 100, 85);
+  textSize(Math.min(20, width * 0.045));
+  text("Blast the falling stars. Rack up points.", width / 2, height * 0.32 + 60);
+  fill(0, 0, 100, 60);
+  textSize(Math.min(15, width * 0.038));
+  text("← →  or  A / D  to move      SPACE  or  tap  to shoot", width / 2, height * 0.32 + 100);
+  if (Math.floor(millis() / 600) % 2 === 0) {
+    fill(50, 70, 100);
+    textSize(Math.min(18, width * 0.042));
+    text("Press SPACE or tap to start", width / 2, height * 0.32 + 160);
+  }
+  if (best > 0) {
+    fill(0, 0, 100, 50);
+    textSize(14);
+    text("Best score: " + best, width / 2, height * 0.32 + 205);
+  }
+}
+
+function drawGameOver() {
+  dimOverlay(60);
+  textAlign(CENTER, CENTER);
+  textStyle(BOLD);
+  drawingContext.shadowBlur = 26;
+  drawingContext.shadowColor = "rgba(255, 80, 80, 0.8)";
+  fill(0, 80, 95);
+  textSize(Math.min(58, width * 0.09));
+  text("GAME OVER", width / 2, height * 0.34);
+  drawingContext.shadowBlur = 0;
+  fill(0, 0, 100);
+  textSize(Math.min(26, width * 0.055));
+  text("Score: " + score, width / 2, height * 0.34 + 70);
+  fill(0, 0, 100, 65);
+  textSize(Math.min(18, width * 0.042));
+  text("Best: " + best, width / 2, height * 0.34 + 108);
+  if (Math.floor(millis() / 600) % 2 === 0) {
+    fill(50, 70, 100);
+    text("Press R or tap to play again", width / 2, height * 0.34 + 165);
+  }
+  textStyle(NORMAL);
+}
+
+// ================= Sound (tiny WebAudio synth) =================
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+
+function sfx(freq, dur, type, vol, slideTo) {
+  if (!audioCtx) return;
+  try {
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || "square";
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    o.start(t);
+    o.stop(t + dur);
+  } catch (e) {}
+}
+</script>
+</body>
+</html>
